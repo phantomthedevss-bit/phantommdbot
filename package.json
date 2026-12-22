@@ -2,7 +2,7 @@
   "name": "phantom-mdbot",
   "version": "1.0.0",
   "private": true,
-  "description": "PHANTOM MDBOT - owner-controlled WhatsApp Web bot with QR pairing, encrypted Supabase session storage and a private dashboard.",
+  "description": "PHANTOM MDBOT - multi-user QR-linked WhatsApp Web bot with per-user encrypted sessions, Supabase Auth and a private dashboard.",
   "type": "module",
   "engines": {
     "node": ">=22.0.0"
@@ -11,7 +11,7 @@
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
     "test": "node --test",
-    "check": "node --check src/server.js && node --check src/services/whatsapp.js && node --check src/services/auth-store.js && node --check src/commands.js && node --check src/security/crypto.js"
+    "check": "node --check src/server.js && node --check src/services/database.js && node --check src/services/session-manager.js && node --check src/services/whatsapp.js && node --check src/services/auth-store.js && node --check src/commands.js && node --check src/security/crypto.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "2.120.1",
