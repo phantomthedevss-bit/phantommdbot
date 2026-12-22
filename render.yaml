@@ -15,16 +15,16 @@ services:
         value: "10000"
       - key: SUPABASE_URL
         value: https://bmtvkpugazahzujxnrzc.supabase.co
+      - key: SUPABASE_PUBLISHABLE_KEY
+        value: sb_publishable_Ev5KzmhY71DknXjbPgFl_g_qxR8n52h
       - key: SUPABASE_SECRET_KEY
         sync: false
       - key: SESSION_ENCRYPTION_KEY
         sync: false
-      - key: ADMIN_PASSWORD
-        sync: false
-      - key: ADMIN_SESSION_SECRET
-        sync: false
-      - key: OWNER_NUMBER
-        sync: false
+      - key: MAX_ACTIVE_SESSIONS
+        value: "4"
+      - key: MAX_SESSIONS_PER_USER
+        value: "1"
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
