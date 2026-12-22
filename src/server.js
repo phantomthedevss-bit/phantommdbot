@@ -150,8 +150,8 @@ app.get("/api/setup-status", (_req, res) => {
   res.json({
     ready: missing.length === 0,
     missing,
-    maxActiveSessions: Number.parseInt(process.env.MAX_ACTIVE_SESSIONS || "4", 10),
-    maxSessionsPerUser: Number.parseInt(process.env.MAX_SESSIONS_PER_USER || "1", 10),
+    maxActiveSessions: Number.parseInt(process.env.MAX_ACTIVE_SESSIONS || "2", 10),
+    maxSessionsPerUser: 1,
   });
 });
 
