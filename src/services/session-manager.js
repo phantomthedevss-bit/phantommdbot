@@ -16,7 +16,7 @@ export class SessionManager {
       global: { headers: { "X-Client-Info": "phantom-mdbot-sessions/1.0.0" } },
     });
     this.instances = new Map();
-    this.maxActive = intEnv("MAX_ACTIVE_SESSIONS", 4, 1, 20);
+    this.maxActive = intEnv("MAX_ACTIVE_SESSIONS", 2, 1, 20);
   }
 
   async list(userId) {
@@ -47,7 +47,7 @@ export class SessionManager {
       .select("id", { count: "exact", head: true })
       .eq("user_id", userId);
     if (countError) throw new Error(`Could not check your session limit: ${countError.message}`);
-    const maxPerUser = intEnv("MAX_SESSIONS_PER_USER", 1, 1, 5);
+    const maxPerUser = 1;
     if ((count ?? 0) >= maxPerUser) {
       throw new Error(`Your account can create up to ${maxPerUser} WhatsApp session(s).`);
     }
