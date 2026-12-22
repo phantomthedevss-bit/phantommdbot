@@ -1,21 +1,15 @@
 import "dotenv/config";
 import express from "express";
-import {
-  createHmac,
-  randomBytes,
-  timingSafeEqual,
-} from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { WhatsAppBot } from "./services/whatsapp.js";
+import { getAdminClient, verifyAccessToken } from "./services/database.js";
+import { SessionManager } from "./services/session-manager.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
-const bot = new WhatsAppBot();
 const PORT = Number(process.env.PORT || 10000);
-const COOKIE_NAME = "phantom_admin";
-const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
-const loginAttempts = new Map();
+let manager;
+const authAttempts = new Map();
 
 app.set("trust proxy", 1);
 app.disable("x-powered-by");
@@ -37,73 +31,9 @@ app.use(express.static(path.join(__dirname, "../public"), {
   maxAge: 0,
 }));
 
-function missingConfiguration() {
-  const required = [
-    "SUPABASE_URL",
-    "SUPABASE_SECRET_KEY",
-    "SESSION_ENCRYPTION_KEY",
-    "ADMIN_PASSWORD",
-    "ADMIN_SESSION_SECRET",
-  ];
-  return required.filter((key) => !process.env[key]);
-}
-
-function validEncryptionKey() {
-  return /^[a-f0-9]{64}$/i.test(process.env.SESSION_ENCRYPTION_KEY || "");
-}
-
-function safeEqual(a, b) {
-  const left = Buffer.from(String(a));
-  const right = Buffer.from(String(b));
-  return left.length === right.length && timingSafeEqual(left, right);
-}
-
-function cookieOptions() {
-  const secure = process.env.NODE_ENV === "production";
-  return `Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}${secure ? "; Secure" : ""}`;
-}
-
-function clearCookie(res) {
-  const secure = process.env.NODE_ENV === "production";
-  res.setHeader("Set-Cookie", `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure ? "; Secure" : ""}`);
-}
-
-function createSessionToken() {
-  const payload = `${Date.now()}.${randomBytes(18).toString("hex")}`;
-  const signature = createHmac("sha256", process.env.ADMIN_SESSION_SECRET)
-    .update(payload)
-    .digest("hex");
-  return `${payload}.${signature}`;
-}
-
-function getCookie(req, name) {
-  const raw = req.headers.cookie ?? "";
-  for (const item of raw.split(";")) {
-    const [key, ...value] = item.trim().split("=");
-    if (key === name) return decodeURIComponent(value.join("="));
-  }
-  return "";
-}
-
-function isAuthenticated(req) {
-  const token = getCookie(req, COOKIE_NAME);
-  const parts = token.split(".");
-  if (parts.length !== 3 || !process.env.ADMIN_SESSION_SECRET) return false;
-  const [timestamp, nonce, signature] = parts;
-  const issuedAt = Number(timestamp);
-  if (!Number.isFinite(issuedAt) || Date.now() - issuedAt > SESSION_TTL_MS || issuedAt > Date.now() + 60_000) {
-    return false;
-  }
-  const payload = `${timestamp}.${nonce}`;
-  const expected = createHmac("sha256", process.env.ADMIN_SESSION_SECRET)
-    .update(payload)
-    .digest("hex");
-  return safeEqual(signature, expected);
-}
-
-function requireAdmin(req, res, next) {
-  if (!isAuthenticated(req)) return res.status(401).json({ error: "Sign in to the owner dashboard." });
-  next();
+function getSessionManager() {
+  if (!manager) manager = new SessionManager();
+  return manager;
 }
 
 function sameOrigin(req) {
@@ -116,93 +46,250 @@ function sameOrigin(req) {
   }
 }
 
-function isBotReady() {
-  return missingConfiguration().length === 0 && validEncryptionKey();
+function requiredConfiguration() {
+  const required = [
+    "SUPABASE_URL",
+    "SUPABASE_PUBLISHABLE_KEY",
+    "SUPABASE_SECRET_KEY",
+    "SESSION_ENCRYPTION_KEY",
+  ];
+  const missing = required.filter((key) => !process.env[key]);
+  if (process.env.SESSION_ENCRYPTION_KEY && !/^[a-f0-9]{64}$/i.test(process.env.SESSION_ENCRYPTION_KEY)) {
+    missing.push("SESSION_ENCRYPTION_KEY (must be 64 hex characters)");
+  }
+  return missing;
+}
+
+function authRateLimit(req, res, next) {
+  const ip = req.ip || "unknown";
+  const now = Date.now();
+  const entry = authAttempts.get(ip) ?? { count: 0, until: 0 };
+  if (entry.until > now) {
+    return res.status(429).json({ error: "Too many authentication attempts. Wait before trying again." });
+  }
+  entry.count += 1;
+  if (entry.count > 12) {
+    entry.count = 0;
+    entry.until = now + 10 * 60_000;
+  }
+  authAttempts.set(ip, entry);
+  next();
+}
+
+function validateCredentials(email, password) {
+  if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+    return "Enter a valid email address.";
+  }
+  if (typeof password !== "string" || password.length < 10 || password.length > 128) {
+    return "Password must be between 10 and 128 characters.";
+  }
+  return null;
+}
+
+async function supabaseAuthRequest(pathname, body, accessToken = null) {
+  const baseUrl = process.env.SUPABASE_URL;
+  const publishableKey = process.env.SUPABASE_PUBLISHABLE_KEY;
+  if (!baseUrl || !publishableKey) {
+    const error = new Error("Supabase Auth is not configured on the server.");
+    error.status = 503;
+    throw error;
+  }
+
+  const response = await fetch(`${baseUrl.replace(/\/$/, "")}/auth/v1/${pathname}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      apikey: publishableKey,
+      ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(payload.msg || payload.message || payload.error_description || payload.error || "Supabase authentication failed.");
+    error.status = response.status;
+    throw error;
+  }
+  return payload;
+}
+
+function requireSameOrigin(req, res, next) {
+  if (!sameOrigin(req)) return res.status(403).json({ error: "Cross-origin request rejected." });
+  next();
+}
+
+async function requireUser(req, res, next) {
+  try {
+    const authorization = req.get("authorization") || "";
+    const match = authorization.match(/^Bearer\s+(.+)$/i);
+    if (!match) return res.status(401).json({ error: "Sign in to continue." });
+
+    const user = await verifyAccessToken(match[1]);
+    if (!user) return res.status(401).json({ error: "Your session expired. Please sign in again." });
+    req.user = user;
+    next();
+  } catch (error) {
+    console.error("[auth-verify]", error.message);
+    res.status(503).json({ error: "Authentication service is temporarily unavailable." });
+  }
+}
+
+function routeError(res, error) {
+  const status = Number.isInteger(error.status) ? error.status : 500;
+  if (status >= 500) console.error("[api]", error.message);
+  res.status(status).json({ error: status >= 500 ? "The request could not be completed. Check server configuration and logs." : error.message });
 }
 
 app.get("/healthz", (_req, res) => {
-  res.status(200).json({ ok: true, app: "PHANTOM MDBOT", status: bot.status });
+  res.status(200).json({ ok: true, app: "PHANTOM MDBOT", mode: "multi-session" });
 });
 
 app.get("/api/setup-status", (_req, res) => {
-  const missing = missingConfiguration();
-  if (process.env.SESSION_ENCRYPTION_KEY && !validEncryptionKey()) {
-    missing.push("SESSION_ENCRYPTION_KEY (must be 64 hex characters)");
-  }
-  res.json({ ready: missing.length === 0, missing });
+  const missing = requiredConfiguration();
+  res.json({
+    ready: missing.length === 0,
+    missing,
+    maxActiveSessions: Number.parseInt(process.env.MAX_ACTIVE_SESSIONS || "4", 10),
+    maxSessionsPerUser: Number.parseInt(process.env.MAX_SESSIONS_PER_USER || "1", 10),
+  });
 });
 
-app.post("/api/login", (req, res) => {
-  if (!sameOrigin(req)) return res.status(403).json({ error: "Cross-origin request rejected." });
-
-  const ip = req.ip || "unknown";
-  const now = Date.now();
-  const attempts = loginAttempts.get(ip) ?? { count: 0, blockedUntil: 0 };
-  if (attempts.blockedUntil > now) {
-    return res.status(429).json({ error: "Too many login attempts. Try again later." });
+app.post("/api/auth/signup", requireSameOrigin, authRateLimit, async (req, res) => {
+  const { email, password } = req.body ?? {};
+  const validationError = validateCredentials(email, password);
+  if (validationError) return res.status(400).json({ error: validationError });
+  try {
+    const result = await supabaseAuthRequest("signup", { email: email.trim(), password });
+    res.status(201).json({
+      user: result.user ? { id: result.user.id, email: result.user.email } : null,
+      session: result.access_token ? {
+        access_token: result.access_token,
+        refresh_token: result.refresh_token,
+        expires_in: result.expires_in,
+        token_type: result.token_type,
+      } : null,
+      needsEmailConfirmation: !result.access_token,
+      message: result.access_token
+        ? "Account created. You are signed in."
+        : "Account created. Check your email to confirm it, then sign in.",
+    });
+  } catch (error) {
+    routeError(res, error);
   }
-
-  if (!process.env.ADMIN_PASSWORD || !process.env.ADMIN_SESSION_SECRET) {
-    return res.status(503).json({ error: "Dashboard is not configured yet. Add the required environment variables in Render." });
-  }
-
-  const password = typeof req.body?.password === "string" ? req.body.password : "";
-  if (!safeEqual(password, process.env.ADMIN_PASSWORD)) {
-    attempts.count += 1;
-    if (attempts.count >= 5) {
-      attempts.count = 0;
-      attempts.blockedUntil = now + 15 * 60_000;
-    }
-    loginAttempts.set(ip, attempts);
-    return res.status(401).json({ error: "Incorrect dashboard password." });
-  }
-
-  loginAttempts.delete(ip);
-  const token = createSessionToken();
-  res.setHeader("Set-Cookie", `${COOKIE_NAME}=${encodeURIComponent(token)}; ${cookieOptions()}`);
-  return res.json({ ok: true });
 });
 
-app.post("/api/logout", requireAdmin, (req, res) => {
-  if (!sameOrigin(req)) return res.status(403).json({ error: "Cross-origin request rejected." });
-  clearCookie(res);
+app.post("/api/auth/login", requireSameOrigin, authRateLimit, async (req, res) => {
+  const { email, password } = req.body ?? {};
+  const validationError = validateCredentials(email, password);
+  if (validationError) return res.status(400).json({ error: validationError });
+  try {
+    const result = await supabaseAuthRequest("token?grant_type=password", { email: email.trim(), password });
+    res.json({
+      user: result.user ? { id: result.user.id, email: result.user.email } : null,
+      session: {
+        access_token: result.access_token,
+        refresh_token: result.refresh_token,
+        expires_in: result.expires_in,
+        token_type: result.token_type,
+      },
+    });
+  } catch (error) {
+    routeError(res, error);
+  }
+});
+
+app.post("/api/auth/refresh", requireSameOrigin, async (req, res) => {
+  const refreshToken = req.body?.refresh_token;
+  if (typeof refreshToken !== "string" || refreshToken.length > 5000) {
+    return res.status(400).json({ error: "A valid refresh token is required." });
+  }
+  try {
+    const result = await supabaseAuthRequest("token?grant_type=refresh_token", { refresh_token: refreshToken });
+    res.json({
+      user: result.user ? { id: result.user.id, email: result.user.email } : null,
+      session: {
+        access_token: result.access_token,
+        refresh_token: result.refresh_token,
+        expires_in: result.expires_in,
+        token_type: result.token_type,
+      },
+    });
+  } catch (error) {
+    routeError(res, error);
+  }
+});
+
+app.post("/api/auth/logout", requireSameOrigin, async (req, res) => {
+  const authorization = req.get("authorization") || "";
+  const token = authorization.match(/^Bearer\s+(.+)$/i)?.[1];
+  if (token && process.env.SUPABASE_URL && process.env.SUPABASE_PUBLISHABLE_KEY) {
+    try {
+      await fetch(`${process.env.SUPABASE_URL.replace(/\/$/, "")}/auth/v1/logout`, {
+        method: "POST",
+        headers: {
+          apikey: process.env.SUPABASE_PUBLISHABLE_KEY,
+          Authorization: `Bearer ${token}`,
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch {}
+  }
   res.json({ ok: true });
 });
 
-app.get("/api/session", requireAdmin, (_req, res) => res.json({ authenticated: true }));
-
-app.get("/api/status", requireAdmin, (_req, res) => {
-  res.json({ ...bot.getStatus(), configured: isBotReady() });
+app.get("/api/me", requireUser, (req, res) => {
+  res.json({ id: req.user.id, email: req.user.email });
 });
 
-app.get("/api/qr", requireAdmin, (_req, res) => {
-  res.json({ qr: bot.qrDataUrl, status: bot.status });
-});
-
-app.post("/api/connect", requireAdmin, async (_req, res) => {
-  if (!sameOrigin(_req)) return res.status(403).json({ error: "Cross-origin request rejected." });
-  if (!isBotReady()) {
-    return res.status(503).json({ error: "Complete the required Render environment variables first." });
-  }
+app.get("/api/sessions", requireUser, async (req, res) => {
   try {
-    const status = await bot.start();
-    res.json(status);
+    res.json({ sessions: await getSessionManager().list(req.user.id) });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    routeError(res, error);
   }
 });
 
-app.post("/api/disconnect", requireAdmin, async (req, res) => {
-  if (!sameOrigin(req)) return res.status(403).json({ error: "Cross-origin request rejected." });
-  res.json(await bot.disconnect());
+app.post("/api/sessions", requireUser, requireSameOrigin, async (req, res) => {
+  try {
+    const session = await getSessionManager().create(req.user.id);
+    res.status(201).json({ session });
+  } catch (error) {
+    routeError(res, error);
+  }
 });
 
-app.post("/api/session/reset", requireAdmin, async (req, res) => {
-  if (!sameOrigin(req)) return res.status(403).json({ error: "Cross-origin request rejected." });
+app.get("/api/sessions/:id/qr", requireUser, async (req, res) => {
   try {
-    res.json(await bot.resetSession());
+    res.json(await getSessionManager().getQr(req.params.id, req.user.id));
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    routeError(res, error);
+  }
+});
+
+app.post("/api/sessions/:id/connect", requireUser, requireSameOrigin, async (req, res) => {
+  const missing = requiredConfiguration();
+  if (missing.length) return res.status(503).json({ error: `Server setup incomplete: ${missing.join(", ")}` });
+  try {
+    res.json(await getSessionManager().connect(req.params.id, req.user.id));
+  } catch (error) {
+    routeError(res, error);
+  }
+});
+
+app.post("/api/sessions/:id/disconnect", requireUser, requireSameOrigin, async (req, res) => {
+  try {
+    res.json(await getSessionManager().disconnect(req.params.id, req.user.id));
+  } catch (error) {
+    routeError(res, error);
+  }
+});
+
+app.delete("/api/sessions/:id", requireUser, requireSameOrigin, async (req, res) => {
+  try {
+    res.json(await getSessionManager().remove(req.params.id, req.user.id));
+  } catch (error) {
+    routeError(res, error);
   }
 });
 
@@ -214,15 +301,15 @@ app.use((error, _req, res, _next) => {
 });
 
 const server = app.listen(PORT, "0.0.0.0", () => {
-  console.log(`PHANTOM MDBOT dashboard listening on port ${PORT}`);
-  if (isBotReady() && process.env.BOT_AUTO_CONNECT !== "false") {
-    bot.start().catch((error) => console.error("[auto-connect]", error.message));
+  console.log(`PHANTOM MDBOT multi-session dashboard listening on port ${PORT}`);
+  if (requiredConfiguration().length === 0 && process.env.BOT_AUTO_CONNECT !== "false") {
+    getSessionManager().restore().catch((error) => console.error("[session-restore]", error.message));
   }
 });
 
 async function shutdown() {
   console.log("Shutting down PHANTOM MDBOT...");
-  await bot.disconnect().catch(() => {});
+  if (manager) await manager.shutdown().catch(() => {});
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(1), 10_000).unref();
 }
