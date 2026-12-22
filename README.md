@@ -64,8 +64,8 @@ Copy .env.example to .env for local use. Never commit .env.
 | SUPABASE_PUBLISHABLE_KEY | Yes | Supabase Auth API key. Safe to use as a publishable key. |
 | SUPABASE_SECRET_KEY | Yes | Backend-only Supabase secret key. Never expose it in browser code or GitHub. |
 | SESSION_ENCRYPTION_KEY | Yes | 32 random bytes encoded as 64 hexadecimal characters. Encrypts persisted WhatsApp auth state. |
-| MAX_ACTIVE_SESSIONS | No | Global active session cap. Defaults to 4. |
-| MAX_SESSIONS_PER_USER | No | Defaults to 1. |
+| MAX_ACTIVE_SESSIONS | No | Global active-session cap. Defaults to 2. |
+Each app user is limited to one linked WhatsApp account.
 | GEMINI_API_KEY | No | Optional AI assistant key. |
 | GEMINI_MODEL | No | Supported Gemini model ID for that API key. |
 | BOT_PREFIX | No | Command prefix; defaults to !. |
