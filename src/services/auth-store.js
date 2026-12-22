@@ -7,18 +7,20 @@ import {
 import pino from "pino";
 import { decryptText, encryptText, parseEncryptionKey } from "../security/crypto.js";
 
-const TABLE = "phantom_bot_state";
+const TABLE = "phantom_bot_auth_state";
 const logger = pino({ level: "silent" });
 
 export class SupabaseAuthStore {
-  constructor() {
+  constructor(sessionId, client = null) {
+    if (!sessionId) throw new Error("A session ID is required for isolated auth storage.");
+    this.sessionId = sessionId;
     const { SUPABASE_URL, SUPABASE_SECRET_KEY, SESSION_ENCRYPTION_KEY } = process.env;
     if (!SUPABASE_URL || !SUPABASE_SECRET_KEY || !SESSION_ENCRYPTION_KEY) {
       throw new Error("Supabase is not configured. Add SUPABASE_URL, SUPABASE_SECRET_KEY and SESSION_ENCRYPTION_KEY.");
     }
 
     this.key = parseEncryptionKey(SESSION_ENCRYPTION_KEY);
-    this.client = createClient(SUPABASE_URL, SUPABASE_SECRET_KEY, {
+    this.client = client ?? createClient(SUPABASE_URL, SUPABASE_SECRET_KEY, {
       auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false },
       global: { headers: { "X-Client-Info": "phantom-mdbot/1.0.0" } },
     });
@@ -30,8 +32,9 @@ export class SupabaseAuthStore {
         const { data, error } = await this.client
           .from(TABLE)
           .select("key,ciphertext")
+          .eq("session_id", this.sessionId)
           .in("key", names);
-        if (error) throw new Error(`Could not read WhatsApp auth keys: ${error.message}`);
+        if (error) throw new Error(`Could not read encrypted auth keys: ${error.message}`);
 
         const byName = new Map((data ?? []).map((row) => [row.key, row.ciphertext]));
         const result = {};
@@ -51,6 +54,7 @@ export class SupabaseAuthStore {
               deletes.push(key);
             } else {
               writes.push({
+                session_id: this.sessionId,
                 key,
                 ciphertext: this.encode(value),
                 updated_at: new Date().toISOString(),
@@ -59,13 +63,19 @@ export class SupabaseAuthStore {
           }
 
           if (writes.length) {
-            const { error } = await this.client.from(TABLE).upsert(writes, { onConflict: "key" });
-            if (error) throw new Error(`Could not save WhatsApp auth keys: ${error.message}`);
+            const { error } = await this.client
+              .from(TABLE)
+              .upsert(writes, { onConflict: "session_id,key" });
+            if (error) throw new Error(`Could not save encrypted auth keys: ${error.message}`);
           }
 
           if (deletes.length) {
-            const { error } = await this.client.from(TABLE).delete().in("key", deletes);
-            if (error) throw new Error(`Could not delete WhatsApp auth keys: ${error.message}`);
+            const { error } = await this.client
+              .from(TABLE)
+              .delete()
+              .eq("session_id", this.sessionId)
+              .in("key", deletes);
+            if (error) throw new Error(`Could not delete encrypted auth keys: ${error.message}`);
           }
         }
       },
@@ -87,47 +97,49 @@ export class SupabaseAuthStore {
     const { data, error } = await this.client
       .from(TABLE)
       .select("ciphertext")
+      .eq("session_id", this.sessionId)
       .eq("key", key)
       .maybeSingle();
-    if (error) throw new Error(`Could not read bot state: ${error.message}`);
+    if (error) throw new Error(`Could not read encrypted session state: ${error.message}`);
     return data?.ciphertext ? this.decode(data.ciphertext) : null;
   }
 
   async setValue(key, value) {
     if (value == null) {
-      const { error } = await this.client.from(TABLE).delete().eq("key", key);
-      if (error) throw new Error(`Could not delete bot state: ${error.message}`);
+      const { error } = await this.client
+        .from(TABLE)
+        .delete()
+        .eq("session_id", this.sessionId)
+        .eq("key", key);
+      if (error) throw new Error(`Could not delete encrypted session state: ${error.message}`);
       return;
     }
     const { error } = await this.client.from(TABLE).upsert({
+      session_id: this.sessionId,
       key,
       ciphertext: this.encode(value),
       updated_at: new Date().toISOString(),
-    }, { onConflict: "key" });
-    if (error) throw new Error(`Could not save bot state: ${error.message}`);
+    }, { onConflict: "session_id,key" });
+    if (error) throw new Error(`Could not save encrypted session state: ${error.message}`);
   }
 
   async init() {
-    const creds = await this.getValue("auth:creds") ?? initAuthCreds();
+    const stored = await this.getValue("auth:creds");
+    const creds = stored ?? initAuthCreds();
     this.state = { creds, keys: this.keys };
-    if (!await this.getValue("auth:creds")) await this.saveCreds();
+    if (!stored) await this.saveCreds();
     return this.state;
   }
 
   async saveCreds() {
-    if (!this.state?.creds) return;
-    await this.setValue("auth:creds", this.state.creds);
+    if (this.state?.creds) await this.setValue("auth:creds", this.state.creds);
   }
 
   async clearAuth() {
-    const { error } = await this.client.from(TABLE).delete().like("key", "auth:%");
-    if (error) throw new Error(`Could not clear WhatsApp auth state: ${error.message}`);
-  }
-
-  async clearAll() {
-    const { error } = await this.client.from(TABLE).delete().like("key", "chat-settings:%");
-    if (error) throw new Error(`Could not clear bot settings: ${error.message}`);
-    await this.clearAuth();
-    this.keys.clear?.();
+    const { error } = await this.client
+      .from(TABLE)
+      .delete()
+      .eq("session_id", this.sessionId);
+    if (error) throw new Error(`Could not clear this session's encrypted state: ${error.message}`);
   }
 }
