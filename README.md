@@ -2,119 +2,144 @@
 
 **Made with 💜 by Phantom**
 
-A lightweight, owner-controlled WhatsApp Web bot built with Node.js, Baileys, Supabase and a private web dashboard.
+A multi-user WhatsApp Web bot with private QR pairing, Supabase Auth, encrypted per-user session storage, a responsive dashboard, and a modular command engine.
 
-> **Important:** Baileys is an unofficial WhatsApp Web integration and is not affiliated with or endorsed by WhatsApp. Linking an account this way may be restricted by WhatsApp. There is no reliable way to guarantee that an account will never be banned. This project deliberately does not include stealth, anti-detection, anti-spam bypass, contact scraping, or bulk unsolicited messaging.
+> **Unofficial integration notice:** Baileys is an unofficial WhatsApp Web integration and is not affiliated with WhatsApp. Linking accounts this way may be restricted by WhatsApp. No implementation can guarantee that an account will never be suspended. The project does not include stealth, anti-detection, enforcement bypass, contact scraping, or bulk unsolicited messaging.
+
+## Multi-session model
+
+- Each person registers and signs in with their own Supabase Auth account.
+- Each registered user can link one WhatsApp account by scanning their own QR code.
+- The session owner can view, connect, disconnect, and delete only their own session.
+- The server enforces a global active-connection limit (4 by default; configure lower on small hosts).
+- Auth state and Signal keys are encrypted with AES-256-GCM before being stored in Supabase.
+- QR codes are kept in memory and are returned only to the signed-in owner of that session.
+- Existing project tables are not used or modified by the bot.
+
+This service is designed for individual users to operate their own linked account. It is not a shared credential vault for unrelated WhatsApp accounts and it does not provide unattended mass messaging.
 
 ## Features
 
-- QR linking through a private owner dashboard.
-- Encrypted WhatsApp authentication state stored in Supabase using AES-256-GCM.
-- Owner password login with signed, HttpOnly, SameSite cookies.
-- Commands: !menu, !ping, !time, !calc, !ai, !about, !owner.
-- Group information, plus optional admin-controlled anti-link and welcome settings.
-- Per-sender command cooldowns and rate limits.
-- Outbound message queue to avoid rapid bursts.
-- Network reconnects use bounded backoff and stop after repeated failures.
-- No message-history or contact scraping feature.
-- No broadcast or bulk-message command.
-- Responsive mobile dashboard with connection status and event log.
+- Email/password registration and login using Supabase Auth.
+- Private per-user QR pairing dashboard.
+- Encrypted session persistence in Supabase.
+- Commands: !menu, !ping, !time, !calc, !ai, !about.
+- Group info and optional admin-controlled anti-link / welcome settings.
+- Per-sender command cooldowns and per-session outbound queue.
+- Bounded reconnect attempts for ordinary network interruptions.
+- No chat-history or address-book scraping.
+- No broadcast or bulk-message feature.
+- Mobile-friendly PHANTOM dashboard.
 
 ## Requirements
 
-- Node.js 22.0.0 or later.
-- A Supabase project.
+- Node.js 22 or later.
+- A Supabase project with email/password Auth enabled.
 - A Render account or another Node.js host.
-- A WhatsApp account that you are authorized to link.
+- An account that the person linking it is authorized to control.
 - Optional Gemini API key for !ai.
-
-## Local development
-
-1. Copy .env.example to .env.
-2. Fill in the private values locally. Never commit .env.
-3. Apply the SQL migration in supabase/migrations/ to your Supabase project.
-4. Install and start with npm install, npm run check, npm test, then npm start.
-5. Open http://localhost:10000, sign in with ADMIN_PASSWORD, and choose Start connection.
-6. On your phone, open WhatsApp → Linked devices → Link a device, then scan the QR.
-
-The dashboard keeps the QR behind owner authentication. Do not share the dashboard password or QR.
-
-## Environment variables
-
-| Name | Required | Purpose |
-|---|---:|---|
-| SUPABASE_URL | Yes | Your Supabase project URL. |
-| SUPABASE_SECRET_KEY | Yes | Backend-only Supabase secret key. Never expose it in browser code or GitHub. |
-| SESSION_ENCRYPTION_KEY | Yes | 32 random bytes encoded as 64 hexadecimal characters; encrypts auth state at rest. |
-| ADMIN_PASSWORD | Yes | Private dashboard password. Use a unique password. |
-| ADMIN_SESSION_SECRET | Yes | Random secret used to sign dashboard cookies. |
-| OWNER_NUMBER | No | Your number in international format, digits only. |
-| GEMINI_API_KEY | No | Enables the optional !ai command. |
-| GEMINI_MODEL | No | A currently supported Gemini model ID for your API project. |
-| BOT_PREFIX | No | Command prefix; defaults to !. |
-| BOT_AUTO_CONNECT | No | Defaults to true; reconnects on service startup if session state exists. |
-| PORT | No | Defaults to 10000. |
-
-Generate random values locally without sharing them by running:
-node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
-
-Run it separately for SESSION_ENCRYPTION_KEY and ADMIN_SESSION_SECRET. Set a different strong value for ADMIN_PASSWORD. Add these values directly to your local .env or Render environment settings. Never paste them into a chat or commit them.
-
-Get the Supabase secret key from:
-https://supabase.com/dashboard/project/bmtvkpugazahzujxnrzc/settings/api-keys
-
-The app uses the server-side secret key only. The publishable key is not needed by this backend.
 
 ## Supabase database
 
-The migration creates one backend-only table:
+Review the migration at:
 
-- public.phantom_bot_state: encrypted auth credentials, Signal keys, and group settings.
+supabase/migrations/20261222090000_create_phantom_bot_state.sql
 
-RLS is enabled. Access for anon and authenticated is revoked; only the backend Supabase secret key should access it. Values are encrypted before they are written to the table.
+It creates two new tables only:
 
-**Do not apply the migration to a hosted project until you have reviewed and approved the exact change.** The migration does not alter or delete your existing tables.
+- public.phantom_bot_sessions — one row per registered app user, with the owner ID and non-secret connection status.
+- public.phantom_bot_auth_state — encrypted credentials and Signal key records scoped to one session ID.
+
+Both tables have Row Level Security enabled. Direct access is revoked from anon and authenticated; only the server-side Supabase secret key is granted access. Server routes verify every access token with Supabase Auth and filter all session operations by the verified user's ID.
+
+The migration does not alter or delete the existing project tables. Do not apply it to the hosted project before reviewing and approving it.
+
+## Environment variables
+
+Copy .env.example to .env for local use. Never commit .env.
+
+| Name | Required | Purpose |
+|---|---:|---|
+| SUPABASE_URL | Yes | Supabase project URL. |
+| SUPABASE_PUBLISHABLE_KEY | Yes | Supabase Auth API key. Safe to use as a publishable key. |
+| SUPABASE_SECRET_KEY | Yes | Backend-only Supabase secret key. Never expose it in browser code or GitHub. |
+| SESSION_ENCRYPTION_KEY | Yes | 32 random bytes encoded as 64 hexadecimal characters. Encrypts persisted WhatsApp auth state. |
+| MAX_ACTIVE_SESSIONS | No | Global active session cap. Defaults to 4. |
+| MAX_SESSIONS_PER_USER | No | Defaults to 1. |
+| GEMINI_API_KEY | No | Optional AI assistant key. |
+| GEMINI_MODEL | No | Supported Gemini model ID for that API key. |
+| BOT_PREFIX | No | Command prefix; defaults to !. |
+| BOT_AUTO_CONNECT | No | Defaults to true. Restores prior sessions after a restart. |
+| PORT | No | Defaults to 10000. |
+
+Generate an encryption key locally:
+
+```bash
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
+Add the result directly to your local .env or Render environment settings. Keep a secure backup: if the key is lost or changed, previously stored WhatsApp auth state can no longer be decrypted.
+
+Get your Supabase secret key at:
+https://supabase.com/dashboard/project/bmtvkpugazahzujxnrzc/settings/api-keys
+
+Never paste secrets into chat, source code, GitHub, or browser-side settings.
 
 ## Commands
 
 | Command | Description |
 |---|---|
-| !menu | List commands |
-| !ping | Connection check |
+| !menu | Show commands |
+| !ping | Connection test |
 | !time | Current server time in WAT |
-| !calc 12*(4+3) | Safe arithmetic calculator |
+| !calc 12*(4+3) | Safe calculator |
 | !ai explain photosynthesis | Optional Gemini assistant |
-| !about | About PHANTOM MDBOT |
-| !owner | Show configured owner contact |
+| !about | Bot information |
 | !groupinfo | Group details |
 | !antilink on/off | Group admin opt-in moderation |
 | !welcome on/off | Group admin opt-in welcome messages |
 
-Commands only run after a user sends the command prefix. Group settings can only be changed by group admins. Anti-link cleanup requires the bot to have group admin permissions.
+Group moderation features are off by default. The bot needs group admin privileges for link removal. Use commands only in chats where the bot is welcome.
+
+## Local development
+
+1. Copy .env.example to .env and fill in the values.
+2. Apply the reviewed SQL migration to the target Supabase project.
+3. Run:
+
+   ```bash
+   npm install
+   npm run check
+   npm test
+   npm start
+   ```
+
+4. Open http://localhost:10000.
+5. Register/sign in, create your WhatsApp session, then scan the QR with WhatsApp → Linked devices → Link a device.
 
 ## Render deployment
 
-This repository includes a render.yaml Blueprint for a Node web service in Frankfurt. The default plan is Free to avoid creating a paid service without your approval.
+The render.yaml Blueprint defines a free Node web service in Frankfurt and uses the main branch. A free service can spin down or restart, which interrupts live WhatsApp connections. Session persistence allows a reconnect attempt after restart, but it does not guarantee uninterrupted uptime. Larger numbers of simultaneous sessions need more memory and an always-on plan; review hosting costs before upgrading.
 
-Render Free web services can spin down after inactivity. This can interrupt a live WhatsApp Web connection until the service wakes and reconnects. A continuously available bot needs an always-on hosting plan; review the price before upgrading.
+Before the first production connection:
 
-After creating the service:
+1. Review and approve the SQL migration.
+2. Add SUPABASE_SECRET_KEY and SESSION_ENCRYPTION_KEY in the Render Environment settings. The publishable key and project URL are already listed in render.yaml.
+3. Set the Supabase Auth email confirmation and site/redirect URLs for the final Render URL.
+4. Open the dashboard, register, sign in, and scan your QR.
 
-1. Add the required environment variables in Render.
-2. Apply the Supabase migration only after reviewing and approving it.
-3. Open the service URL and sign in.
-4. Start the connection and scan the QR from your phone.
+## Security and privacy
 
-## Security and privacy notes
-
-- The service hosts one WhatsApp account owned/controlled by the operator; other people can use bot commands by messaging that account. It does not host arbitrary customers' WhatsApp sessions.
-- The bot does not scrape contacts or download full chat history.
-- Session credentials are sensitive long-lived credentials. Encryption protects stored values, but whoever controls the Render environment and its secrets can operate the bot.
-- If you suspect the dashboard or session has been exposed, disconnect the linked device from WhatsApp and reset the session.
-- Anti-link and welcome features are off by default.
-- Reconnect logic handles ordinary network failures only. It does not try to defeat platform restrictions.
-- Use WhatsApp in a way that respects recipients' consent, group rules, and platform terms.
+- Session data is segregated by session ID and tied to the owning Supabase user.
+- RLS is enabled and browser roles cannot query the bot session tables directly.
+- The backend verifies user JWTs with the Supabase Auth server before serving session data.
+- WhatsApp auth state is encrypted before being written to the database.
+- QR codes are not persisted in the database.
+- The app does not scrape contacts or retain full chat histories.
+- A service operator with access to Render environment variables can operate the bot. Protect hosting account access and encryption-key backups.
+- If a linked device is no longer trusted, disconnect it from WhatsApp Linked Devices and remove the session from the dashboard.
+- This project includes basic rate limits and does not attempt to evade platform restrictions.
 
 ## License
 
-MIT. See LICENSE.
+MIT.
