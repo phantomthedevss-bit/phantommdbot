@@ -22,9 +22,7 @@ services:
       - key: SESSION_ENCRYPTION_KEY
         sync: false
       - key: MAX_ACTIVE_SESSIONS
-        value: "4"
-      - key: MAX_SESSIONS_PER_USER
-        value: "1"
+        value: "2"
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
