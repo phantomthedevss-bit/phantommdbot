@@ -2,7 +2,7 @@ import "dotenv/config";
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getAdminClient, verifyAccessToken } from "./services/database.js";
+import { verifyAccessToken } from "./services/database.js";
 import { SessionManager } from "./services/session-manager.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
