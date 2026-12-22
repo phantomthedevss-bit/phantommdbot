@@ -15,8 +15,9 @@ create table if not exists public.phantom_bot_sessions (
   last_connected_at timestamptz
 );
 
-create index if not exists phantom_bot_sessions_user_created_idx
-  on public.phantom_bot_sessions (user_id, created_at desc);
+-- One linked WhatsApp account per registered app user; many users can connect independently.
+create unique index if not exists phantom_bot_sessions_one_per_user_idx
+  on public.phantom_bot_sessions (user_id);
 
 create index if not exists phantom_bot_sessions_status_idx
   on public.phantom_bot_sessions (status, updated_at desc);
