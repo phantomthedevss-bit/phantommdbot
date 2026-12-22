@@ -15,7 +15,9 @@ function participantIsAdmin(metadata, jid) {
 }
 
 export class WhatsAppBot {
-  constructor() {
+  constructor(session, onStateChange = () => {}) {
+    this.session = session;
+    this.onStateChange = onStateChange;
     this.socket = null;
     this.authStore = null;
     this.status = "disconnected";
@@ -33,6 +35,16 @@ export class WhatsAppBot {
     this.settingsCache = new Map();
     this.activity = [];
     this.commandHandler = createCommandHandler(this);
+  }
+
+  setStatus(status, lastError = this.lastError) {
+    this.status = status;
+    this.lastError = lastError;
+    try {
+      this.onStateChange(this.getStatus());
+    } catch (error) {
+      console.error("[session-status]", error.message);
+    }
   }
 
   record(action, detail = "") {
@@ -61,6 +73,7 @@ export class WhatsAppBot {
 
   getStatus() {
     return {
+      sessionId: this.session.id,
       status: this.status,
       connected: this.status === "connected",
       number: this.connectedNumber,
@@ -78,13 +91,12 @@ export class WhatsAppBot {
 
     this.starting = true;
     this.stopRequested = false;
-    this.status = "connecting";
     this.qrDataUrl = null;
-    this.lastError = null;
+    this.setStatus("connecting", null);
     this.record("connection_start");
 
     try {
-      this.authStore = new SupabaseAuthStore();
+      this.authStore = new SupabaseAuthStore(this.session.id);
       const auth = await this.authStore.init();
 
       const socket = makeWASocket({
@@ -104,6 +116,7 @@ export class WhatsAppBot {
         this.authStore?.saveCreds().catch((error) => {
           this.lastError = "Could not persist encrypted WhatsApp session state.";
           console.error("[auth-store]", error.message);
+          this.setStatus("error", this.lastError);
         });
       });
 
@@ -132,8 +145,7 @@ export class WhatsAppBot {
 
       return this.getStatus();
     } catch (error) {
-      this.status = "error";
-      this.lastError = error.message;
+      this.setStatus("error", error.message);
       this.record("connection_error", error.message);
       throw error;
     } finally {
@@ -151,20 +163,19 @@ export class WhatsAppBot {
           margin: 2,
           width: 320,
         });
-        this.status = "qr_ready";
+        this.setStatus("qr_ready", null);
         this.record("qr_ready");
-      } catch (error) {
-        this.lastError = "Could not render the QR code.";
+      } catch {
+        this.setStatus("error", "Could not render the QR code.");
       }
     }
 
     if (connection === "open") {
-      this.status = "connected";
       this.qrDataUrl = null;
       this.connectedNumber = socket.user?.id?.split(":")[0] ?? null;
       this.startedAt = Date.now();
       this.retryCount = 0;
-      this.lastError = null;
+      this.setStatus("connected", null);
       this.record("connected");
     }
 
@@ -175,38 +186,32 @@ export class WhatsAppBot {
       this.startedAt = null;
 
       if (this.stopRequested) {
-        this.status = "disconnected";
+        this.setStatus("disconnected", null);
         this.record("manual_disconnect");
         return;
       }
 
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       if (statusCode === DisconnectReason.loggedOut) {
-        this.status = "logged_out";
-        this.lastError = "WhatsApp logged this linked device out. A fresh QR scan is required.";
+        this.setStatus("logged_out", "WhatsApp logged this linked device out. A fresh QR scan is required.");
         this.record("logged_out");
         return;
       }
 
-      this.status = "disconnected";
-      this.lastError = statusCode ? `Connection closed (code ${statusCode}).` : "Connection closed.";
+      this.setStatus("disconnected", statusCode ? `Connection closed (code ${statusCode}).` : "Connection closed.");
       this.record("connection_closed", statusCode ?? "unknown");
 
-      // Recover only from ordinary network disconnects. Stop after a few attempts;
-      // never try to evade platform restrictions or repeatedly hammer the service.
-      if (this.retryCount < 4) {
+      // Ordinary network recovery only: bounded attempts, no evasion or bypass behavior.
+      const maxRetries = 4;
+      if (this.retryCount < maxRetries) {
         const delay = Math.min(30_000, 2_000 * (2 ** this.retryCount));
         this.retryCount += 1;
-        this.status = "reconnecting";
+        this.setStatus("reconnecting", this.lastError);
         this.retryTimer = setTimeout(() => {
-          this.start().catch((error) => {
-            this.status = "error";
-            this.lastError = error.message;
-          });
+          this.start().catch((error) => this.setStatus("error", error.message));
         }, delay);
       } else {
-        this.status = "retry_exhausted";
-        this.lastError = "Reconnect attempts paused. Review the connection and press Connect to try again.";
+        this.setStatus("retry_exhausted", "Reconnect attempts paused. Review the connection and press Connect to try again.");
       }
     }
   }
@@ -293,21 +298,11 @@ export class WhatsAppBot {
     this.qrDataUrl = null;
     this.connectedNumber = null;
     this.startedAt = null;
-    this.status = "disconnected";
+    this.setStatus("disconnected", null);
     if (socket) {
-      try { socket.end(new Error("Disconnected by owner")); } catch {}
+      try { socket.end(new Error("Disconnected by user")); } catch {}
     }
     this.record("manual_disconnect");
-    return this.getStatus();
-  }
-
-  async resetSession() {
-    await this.disconnect();
-    if (!this.authStore) this.authStore = new SupabaseAuthStore();
-    await this.authStore.clearAll();
-    this.authStore = null;
-    this.status = "disconnected";
-    this.record("session_reset");
     return this.getStatus();
   }
 }
