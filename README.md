@@ -22,7 +22,7 @@ A lightweight, owner-controlled WhatsApp Web bot built with Node.js, Baileys, Su
 
 ## Requirements
 
-- Node.js 20.0.0 or later (Node 22 is recommended).
+- Node.js 22.0.0 or later.
 - A Supabase project.
 - A Render account or another Node.js host.
 - A WhatsApp account that you are authorized to link.
@@ -117,4 +117,4 @@ After creating the service:
 
 ## License
 
-MIT. See LICENSE when added.
+MIT. See LICENSE.
